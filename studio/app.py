@@ -210,10 +210,7 @@ def main() -> int:
 
     if args.simulate:
         return run_cli_simulation(args.simulate)
-    if args.serve:
-        serve_gradio(studio_dir)
-        return 0
-    ap.print_help()
+    serve_gradio(studio_dir)
     return 0
 
 
