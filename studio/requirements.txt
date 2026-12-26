@@ -1,1 +1,1 @@
-gradio>=4.44.0
+# Uses pre-installed Gradio 6.29.1 in ModelScope Studio image (stdlib-only simulator)

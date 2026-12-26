@@ -143,6 +143,7 @@ def serve_gradio(studio_dir: Path) -> None:
     }
     md_15b = (data_dir / "minicpm5_15b_ablation.md").read_text(encoding="utf-8") if (data_dir / "minicpm5_15b_ablation.md").exists() else ""
     md_35b = (data_dir / "minicpm_v47_35b_ablation.md").read_text(encoding="utf-8") if (data_dir / "minicpm_v47_35b_ablation.md").exists() else ""
+    md_35b_adv = (data_dir / "minicpm_v47_35b_adv.md").read_text(encoding="utf-8") if (data_dir / "minicpm_v47_35b_adv.md").exists() else ""
 
     def run_sim(model_label: str, win: int, depth: int):
         sweep_path = traces[model_label]
@@ -186,6 +187,7 @@ def serve_gradio(studio_dir: Path) -> None:
                 btn.click(run_sim, inputs=[model_dd, win_slider, depth_slider], outputs=[out_df, out_json])
             with gr.Tab("MiniCPM-V-4.7-35B-A3B 实测报告"):
                 gr.Markdown(md_35b or "暂无数据")
+                gr.Markdown("### 进阶消融：`LLAMA_MOE_LAYER_WINDOWS` 与 `MATMUL_SPLIT=2/3`\n\n" + (md_35b_adv or "暂无数据"))
             with gr.Tab("MiniCPM5-15B-A2.5B 实测报告"):
                 gr.Markdown(md_15b or "暂无数据")
             with gr.Tab("分组混合精度分析结论"):
