@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Parse llama.cpp-omni [les] stderr logs, TUI/perf timings, RSS, and LLAMA_MOE_SWEEP traces.
 
-Outputs:
-  1. Structured JSON metrics summary (--json-out)
-  2. Clean Markdown comparison table (--md-out)
-  3. Optional top-frequency expert prewarm table for LLAMA_MOE_PREWARM (--prewarm-out)
+Reports BOTH:
+  - Exact full-run totals (`total[final] miss/MiB/pread_ms`, `lookahead-prefetch: armed`, `policy-stats`)
+  - Sampled per-ubatch decode metrics (explicitly noting logged span vs full generation)
 """
 
 from __future__ import annotations
@@ -23,7 +22,11 @@ RE_PERF_PROMPT = re.compile(
 RE_PERF_EVAL = re.compile(
     r"(?<!prompt )eval time\s*=\s*([\d.]+)\s*ms\s*/\s*(\d+)\s*(?:runs|tokens)\s*\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)"
 )
-RE_TOTAL_IO = re.compile(r"\[les\]\s+total\[([^\]]+)\]:\s+miss=(\d+)\s+bytes=([\d.]+)\s+MiB\s+pread=([\d.]+)ms")
+RE_TOTAL_FINAL = re.compile(r"\[les\]\s+total\[final\]:\s+miss=(\d+)\s+bytes=([\d.]+)\s+MiB\s+pread=([\d.]+)ms")
+RE_ARMED = re.compile(r"\[les\]\s+lookahead-prefetch:\s+armed=(\d+)")
+RE_POLICY_STATS = re.compile(
+    r"\[les\]\s+policy-stats:\s+evict=(\S+)\s+hot_pin_skipped=(\d+)\s+adaptive_trimmed=(\d+)"
+)
 RE_MERGE = re.compile(
     r"\[les\]\s+merge-scan:\s+experts=(\d+)\s+runs=(\d+)\s+avg_run=([\d.]+)\s+max_run=(\d+)\s+zerocopy=([\d.]+)%"
 )
@@ -37,21 +40,19 @@ RE_UBATCH = re.compile(
     r"pevsave=(\d+)\s+pevforced=(\d+)\s+pfcached=(\d+)\s+usedpf=(\d+)"
 )
 RE_TIME_RSS = re.compile(r"(\d+)\s+maximum resident set size")
+RE_TIME_FOOTPRINT = re.compile(r"(\d+)\s+peak memory footprint")
 
 
 def extract_clean_generation(raw_stdout: str) -> str:
     cleaned = ANSI_ESCAPE.sub("", raw_stdout)
-    # Strip TUI header up to '> <prompt>' and footer starting at '[ Prompt:'
     if "\n> " in cleaned:
         after_prompt = cleaned.split("\n> ", 1)[1]
-        # Skip the echoed prompt line(s) up to thinking/generation start
         lines = after_prompt.splitlines()
         body_lines = []
         started = False
         for ln in lines[1:]:
             if "[ Prompt:" in ln or ln.strip() == "Exiting...":
                 break
-            # Strip spinner prefix if present on first line
             if not started:
                 ln = re.sub(r"^[|\-/\\\s]+", "", ln)
                 if not ln.strip():
@@ -75,11 +76,16 @@ def parse_run_log(log_path: Path, out_txt_path: Path | None = None) -> dict:
         "decode_tps": None,
         "ms_per_token": None,
         "max_rss_mib": None,
+        "peak_footprint_mib": None,
         "metal_slot_mib": None,
         "metal_resident_mib": None,
-        "total_demand_miss": 0,
-        "total_demand_mib": 0.0,
-        "total_demand_pread_ms": 0.0,
+        "total_final_miss": 0,
+        "total_final_mib": 0.0,
+        "total_final_pread_ms": 0.0,
+        "lookahead_armed": 0,
+        "policy_evict": "lru",
+        "hot_pin_skipped": 0,
+        "adaptive_trimmed": 0,
         "decode_steps_logged": 0,
         "decode_miss_sum": 0,
         "decode_hit_sum": 0,
@@ -88,9 +94,8 @@ def parse_run_log(log_path: Path, out_txt_path: Path | None = None) -> dict:
         "decode_pread_wall_ms": 0.0,
         "decode_pmgmt_ms": 0.0,
         "decode_pfread_sum": 0,
+        "decode_pfskip_sum": 0,
         "decode_usedpf_max": 0,
-        "decode_pevsave_max": 0,
-        "decode_pfcached_max": 0,
         "miss_position_curve": None,
         "merge_avg_run": None,
         "merge_zerocopy_pct": None,
@@ -115,16 +120,30 @@ def parse_run_log(log_path: Path, out_txt_path: Path | None = None) -> dict:
     m = RE_TIME_RSS.search(stderr_text)
     if m:
         result["max_rss_mib"] = round(int(m.group(1)) / (1024 * 1024), 2)
+    m = RE_TIME_FOOTPRINT.search(stderr_text)
+    if m:
+        result["peak_footprint_mib"] = round(int(m.group(1)) / (1024 * 1024), 2)
 
     m = RE_METAL_PARK.search(stderr_text)
     if m:
         result["metal_slot_mib"] = round(float(m.group(1)) - float(m.group(2)), 2)
         result["metal_resident_mib"] = round(float(m.group(2)), 2)
 
-    for m in RE_TOTAL_IO.finditer(stderr_text):
-        result["total_demand_miss"] = int(m.group(2))
-        result["total_demand_mib"] = float(m.group(3))
-        result["total_demand_pread_ms"] = float(m.group(4))
+    m_all = RE_TOTAL_FINAL.findall(stderr_text)
+    if m_all:
+        result["total_final_miss"] = int(m_all[-1][0])
+        result["total_final_mib"] = float(m_all[-1][1])
+        result["total_final_pread_ms"] = float(m_all[-1][2])
+
+    m = RE_ARMED.search(stderr_text)
+    if m:
+        result["lookahead_armed"] = int(m.group(1))
+
+    m_ps = RE_POLICY_STATS.findall(stderr_text)
+    if m_ps:
+        result["policy_evict"] = m_ps[-1][0]
+        result["hot_pin_skipped"] = int(m_ps[-1][1])
+        result["adaptive_trimmed"] = int(m_ps[-1][2])
 
     m = RE_MISS_POS.search(stderr_text)
     if m:
@@ -138,7 +157,7 @@ def parse_run_log(log_path: Path, out_txt_path: Path | None = None) -> dict:
     for m in RE_UBATCH.finditer(stderr_text):
         tok = int(m.group(2))
         span = int(m.group(15))
-        if tok == 1:  # Pure single-token decode steps (excludes warmup tok=2 and prompt prefill tok>1)
+        if tok == 1:
             result["decode_steps_logged"] += span
             result["decode_miss_sum"] += int(m.group(6))
             result["decode_hit_sum"] += int(m.group(7))
@@ -146,16 +165,14 @@ def parse_run_log(log_path: Path, out_txt_path: Path | None = None) -> dict:
             result["decode_demand_mib"] += float(m.group(11))
             result["decode_readall_mib"] += float(m.group(12))
             result["decode_pmgmt_ms"] += float(m.group(16))
+            result["decode_pfskip_sum"] += int(m.group(17))
             result["decode_pfread_sum"] += int(m.group(20))
-            result["decode_pevsave_max"] = max(result["decode_pevsave_max"], int(m.group(24)))
-            result["decode_pfcached_max"] = max(result["decode_pfcached_max"], int(m.group(26)))
             result["decode_usedpf_max"] = max(result["decode_usedpf_max"], int(m.group(27)))
 
     total_dec_lookups = result["decode_miss_sum"] + result["decode_hit_sum"]
     result["decode_cache_hit_pct"] = (
         round(100.0 * result["decode_hit_sum"] / total_dec_lookups, 2) if total_dec_lookups > 0 else 0.0
     )
-    result["decode_prefetch_mib"] = round(max(0.0, result["decode_readall_mib"] - result["decode_demand_mib"]), 2)
     return result
 
 
@@ -175,10 +192,8 @@ def parse_sweep_file(sweep_path: Path, prewarm_k: int = 24) -> tuple[dict, list[
             continue
         layer_id = int(parts[0][1:])
         max_layer = max(max_layer, layer_id)
-        e_str = parts[1][2:] if parts[1].startswith("E:") else ""
-        p_str = parts[2][2:] if parts[2].startswith("P:") else ""
-        used = [int(x) for x in e_str.split(",") if x]
-        pred = [int(x) for x in p_str.split(",") if x]
+        used = [int(x) for x in parts[1][2:].split(",") if x] if parts[1].startswith("E:") else []
+        pred = [int(x) for x in parts[2][2:].split(",") if x] if parts[2].startswith("P:") else []
         used_set = set(used)
         layer_steps[layer_id] += 1
         for e in used:
@@ -192,8 +207,7 @@ def parse_sweep_file(sweep_path: Path, prewarm_k: int = 24) -> tuple[dict, list[
     top_cov_total = 0
     for lid in range(max_layer + 1):
         cnt = layer_freq.get(lid, collections.Counter())
-        top_ids = [eid for eid, _ in cnt.most_common(prewarm_k)]
-        prewarm_rows.append(top_ids)
+        prewarm_rows.append([eid for eid, _ in cnt.most_common(prewarm_k)])
         if cnt:
             top_cov_hits += sum(freq for _, freq in cnt.most_common(prewarm_k))
             top_cov_total += sum(cnt.values())
@@ -251,22 +265,22 @@ def main() -> int:
     args.json_out.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
     md = [
-        "# AIHT2027 课题 7.3 端侧 MoE 专家流式推理（LES）实测基线与对照报告",
+        "# AIHT2027 课题 7.3 端侧 MoE 专家流式推理（LES）实测对照报告",
         "",
-        "## 1. 端到端精度一致性（Token-Exact）、性能与显存/I/O 对照矩阵",
+        "## 1. 全量确定性指标（精度 / I/O 流量 / 调度计数）与端到端性能、内存矩阵",
         "",
-        "| 实验臂 | 配置说明 | 逐Token一致 | Prefill (t/s) | Decode (t/s) | 单步耗时 (ms/tok) | 峰值 RSS (MiB) | Decode 命中率 | Demand 读 (MiB) | 总读含预取 (MiB) | 预取命中 `usedpf` |",
-        "| --- | --- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| 实验臂 | 配置说明 | 逐Token一致 | Decode (t/s) | 峰值 RSS / Footprint (MiB) | `total[final]` Miss | `total[final]` MiB | `PF_armed` | 采样 `pfskip` | 采样 `pfread` | `hot_pin_skip` | `adapt_trim` |",
+        "| --- | --- | :---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in runs:
         match_str = "PASS (100%)" if r["exact_match_vs_ref"] else "DIFF"
-        hit_str = "mmap" if r["arm"] == "mmap_oracle" else f"{r['decode_cache_hit_pct']:.1f}%"
+        mem_str = f"{r['max_rss_mib'] or 0:.0f} / {r['peak_footprint_mib'] or 0:.0f}"
         md.append(
             f"| `{r['arm']}` | {r['description']} | {match_str} | "
-            f"{r['prefill_tps'] or 0:.2f} | **{r['decode_tps'] or 0:.2f}** | "
-            f"{r['ms_per_token'] or 0:.2f} | {r['max_rss_mib'] or 0:.1f} | "
-            f"{hit_str} | {r['decode_demand_mib']:.0f} | "
-            f"{r['decode_readall_mib']:.0f} | {r['decode_usedpf_max']} |"
+            f"**{r['decode_tps'] or 0:.2f}** | {mem_str} | "
+            f"{r['total_final_miss']} | {r['total_final_mib']:.1f} | "
+            f"{r['lookahead_armed']} | {r['decode_pfskip_sum']} | {r['decode_pfread_sum']} | "
+            f"{r['hot_pin_skipped']} | {r['adaptive_trimmed']} |"
         )
 
     if sweep_summary:

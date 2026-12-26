@@ -22,13 +22,16 @@ aiht2027-edge-moe-les/
 │   ├── env-check.sh             # 硬件、工具链与上游基线 commit 核验
 │   ├── build.sh                 # Apple Silicon Metal 嵌入式着色器 Release 编译
 │   ├── download-model.sh        # 从魔搭拉取官方 LES 参照模型至 models/
+│   ├── pack-model.sh            # 标准 GGUF -> LES 单文件重打包、逐字节校验与 probe
 │   ├── test-unit.sh             # 运行 test-moe-slot-window 三组核心不变量单测
 │   ├── bench-io.sh              # 运行上游带宽基准 + macOS F_NOCACHE 真冷盘延迟基准
-│   ├── baseline.sh              # 运行 6 臂无损一致性与 LES 性能/I/O 对照矩阵
+│   ├── baseline.sh              # 运行 6 臂无损一致性与 LES 调度对照矩阵
+│   ├── ablate-policy.sh         # 运行 7 臂 LFU-Decay / 热钉住 / 自适应预取 / 熵规划消融
 │   └── analyze-trace.sh         # 重新解析实验日志与 LLAMA_MOE_SWEEP 轨迹产出报告
 ├── tools/
 │   ├── macos_fnocache_io_bench.py # Darwin F_NOCACHE=1 物理 SSD P50/P95/P99 延迟与多线程带宽测量
-│   └── analyze_les_sweep.py     # LES 日志/轨迹结构化解析与静态预热表生成器
+│   ├── analyze_les_sweep.py     # LES 日志/轨迹全量确定性指标解析与静态预热表生成器
+│   └── plan_layer_windows.py    # 基于路由熵与边际 Miss 下降的按层窗口背包规划器
 ├── studio/
 │   └── app.py                   # 魔搭创空间（Gradio）看板 & 离线 Slot-Bank 策略对比仿真器
 ├── docs/

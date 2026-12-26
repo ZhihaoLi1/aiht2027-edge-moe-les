@@ -1,12 +1,12 @@
-# 魔搭 AI 公开赛 2027（AIHT2027）报名增强与个人主页文稿（含已跑通实测证据版）
+# 魔搭 AI 公开赛 2027（AIHT2027）报名增强与个人主页文稿（含 Phase 2 消融实测版）
 
-> 说明：本文件供你在 `2027-01-10 18:00` 报名截止前直接复制粘贴到魔搭后台，全程未打断你当前前台浏览器。
+> 说明：本文件供你在 `2027-01-10 18:00` 报名截止前核对参考，已严格去敏、仅使用公开仓库与本机可复现实验数据。
 > - 个人主页编辑入口：`https://modelscope.cn/my/settings/profile`
 > - 报名表修改入口：`https://modelscope.cn/events/455/signup?mode=edit`
 
 ---
 
-## 一、魔搭个人主页简介（可直接粘贴至「个人简介」富文本栏）
+## 一、魔搭个人主页简介
 
 **LLM 系统与性能工程（Infra Engineer @ 面壁智能）**
 
@@ -19,20 +19,23 @@
 
 ---
 
-## 二、报名表「为什么选择这个课题？以及你的初步提案」硬核实测版
+## 二、报名表「为什么选择这个课题？以及你的初步提案」
 
 **【主选 7.3：端侧 MoE 专家流式推理的软硬协同优化】**
 
-1. **选择原因与实测痛点归因（已完成本地基线复现与源码剖析）**
-   端侧推理与本人日常 LLM Infra（MoE 系统优化、低比特混合精度、细粒度 Profiling）强相关。我已在本地 Apple M5（Metal + `fcntl(F_NOCACHE=1)` 物理闪存冷读隔离）上完整编译跑通基线仓 `tc-mb/llama.cpp-omni`（`5b7bb3b3`）与 `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF`（1 dense + 27 MoE 层，160E/top-16）6 臂无损对照实验，定位出三大核心瓶颈与两处上游缺陷：
-   - **I/O 尾延迟与并发拐点**：单专家（`1320 KiB`）`F_NOCACHE=1` 冷读 `P50 = 0.51 ms`，但 `P99 = 27.40 ms`（53× 尾延迟尖峰）；单线程随机带宽仅 `0.33 GB/s`，4–16 线程并发可拉升至 `2.99–4.15 GB/s`。
-   - **过激预取导致的带宽反噬悖论**：在 100% 逐 token 无损一致前提下，冷盘按需解码仅 `4.90 t/s`（需求读 `5013 MiB`），启用 `window=32 + --moe-predictor (depth=8)` 提速至 `9.80 t/s`（命中率 `74.5%`，达全量 `mmap` 上限 `9.90 t/s` 的 **99.0%**，物理内存峰值仅 `1.71 GiB`）；但进一步将预取深度推至 `depth=12 (window=40)` 时，尽管命中率升至 `83.3%`、按需读降至 `839 MiB`，**解码吞吐反而暴跌 24.5% 至 `7.40 t/s`**，证实无门控尾部预取占满闪存队列并放大关键路径尾延迟。
-   - **已修复的上游运行时缺陷**：定位并修复了 (1) `llama-moe-slot.cpp` 在独占上下文多轮对话从 Prefill 切回 Decode 时误清私有解码窗口缓存，以及非末尾层 `ubatch` 行数跟踪污染的问题；(2) `omni-ios.cpp` / `token2wav-impl.cpp` 在 `ENABLE_COREML=OFF` 下的编译链接缺失，以及 `test-moe-slot-window.cpp` 对前导 Dense 层（`leading_dense_block_count > 0`）架构的泛化支持，三组槽位不变量测试已全量通过。
+1. **选择原因与实测进展（已完成本地基线、三项上游补丁与 7 臂受控消融）**
+   端侧推理与本人日常 LLM Infra（MoE 系统优化、低比特混合精度、细粒度 Profiling）强相关。已在本地 Apple M5（Metal + `fcntl(F_NOCACHE=1)` 物理闪存冷读隔离）上完整编译跑通基线仓 `tc-mb/llama.cpp-omni`（`5b7bb3b3`）与 `OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF`（1 dense + 27 MoE 层，160E/top-16）：
+   - **冷盘 I/O 基线**：单专家（`1320 KiB`）`F_NOCACHE=1` 冷读 `P50 = 0.51 ms`，`P99 = 27.40 ms`（53× 尾延迟尖峰）；随机并发带宽 1→16 线程从 `0.33 GB/s` 扩展至 `4.15 GB/s`。
+   - **三项已验证上游补丁**：(1) 修复 `omni-ios.cpp` / `token2wav-impl.cpp` 在 `ENABLE_COREML=OFF` 下的编译链接缺失；(2) 修复 `llama-moe-slot.cpp` 在独占上下文多轮对话 Prefill→Decode 切换时误清私有解码窗口缓存的回归缺陷、收敛 `ubatch_acc` 跨层行数跟踪边界，并泛化 `test-moe-slot-window.cpp` 支持前导 Dense 层模型；(3) 新增可开关 **LFU-Decay 槽位替换**、**热专家防预取驱逐（`LLAMA_MOE_HOT_PIN_MIN`）**、**按层 miss EMA 自适应预取门控（`LLAMA_MOE_PREFETCH_ADAPTIVE` / `PF_MAX_READ`）** 以及熵规划工具 `tools/plan_layer_windows.py`（全部 3 组槽位不变量单测在新策略下全通）。
+   - **7 臂受控消融（全部 100% 逐 token 无损一致）**：
+     - 同内存预算（`avg 32 slots, d=8`）：`total[final]` 缺失从上游 LRU 的 `12,303`（`15,859.3 MiB`）降至 **`12,033`（`15,511.3 MiB`，-348.0 MiB）**，`pfskip` 降低 **60%**（`20 → 8`），采样预取读减少 **6.0%**（`1608 → 1512`）。
+     - 宽窗口（`w=40, d=12`）：`total[final]` 缺失从 `10,595`（`13,657.6 MiB`）降至 **`10,146`（`13,078.8 MiB`，-578.8 MiB，-4.24%）**，`pfskip` 降低 **31.3%**（`32 → 22`），采样预取读减少 **10.2%**（`2077 → 1866`，`adapt_trim=368`）。
+     - *(方法学注记：实测发现并发写盘会导致单次墙钟 `t/s` 显著波动，后续评测统一以确定性 Miss/MiB 与空载多轮中位数为准。)*
 
-2. **后续技术攻坚与开源交付计划**
-   - **无损调度核心升级**：将已在真实 27,216 次激活轨迹上验证有效的 **频率衰减混合槽位替换（LFU-Decay Hybrid，无预取下较 LRU 提升 +7.19% 命中率、减少 2.52 GiB 闪存读取）** 与 **置信度/带宽自适应预取门控** 合入 `llama-moe-slot.cpp`，消除 `depth>8` 时的带宽反噬；并基于逐层路由熵自动规划 `LLAMA_MOE_LAYER_WINDOWS`。
-   - **软硬与格式协同进阶**：扩展 `MiniCPM-V-4.7-35B-A3B`（40L×256E/top-8）第二几何验证，联调 `LLAMA_MOE_MATMUL_SPLIT` 算存重叠与分组混合精度打包工具（配 PPL 精度护栏）。
-   - **双端开源交付**：在 GitHub 与魔搭同步开源一键复现实验脚手架、Trace 数据集、魔搭创空间（Studio）交互式策略仿真看板，并将修复与通用调度改进持续回馈上游 PR。
+2. **后续攻坚与双端开源交付**
+   - 推进第二几何模型 `OpenBMB/MiniCPM-V-4.7-35B-A3B`（40L×256E/top-8）LES 重打包与跨模型泛化验证；
+   - 联调 `LLAMA_MOE_MATMUL_SPLIT` 算存重叠与分组混合精度打包（配 `llama-perplexity` PPL 精度护栏）；
+   - 在 GitHub 与魔搭同步开源可一键复现脚手架、Trace 数据集与魔搭创空间（Studio）交互式策略仿真看板，持续回馈上游 PR。
 
 **【备选 3.3：Diffusion 模型的计算资源优化】**
 

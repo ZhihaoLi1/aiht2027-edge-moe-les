@@ -34,10 +34,26 @@
 - **6 臂无损端到端基准（`baseline` on `MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF`）**：
   - 全部 6 个实验臂均与 `mmap_oracle`（`9.90 t/s`）**逐 token 100% 严格一致**；
   - `cold_demand_only`（`4.90 t/s`，Demand 读取 `5013 MiB`）→ `les_window32_nopf`（`8.80 t/s`，命中率 `53.0%`）→ `les_trained_pred_d8`（**`9.80 t/s`，`2.00×` 加速，达全内存 `mmap` 速度的 99.0%**，命中率 `74.5%`，物理内存 footprint 仅 `1.71 GiB` / RSS `2637 MiB`）；
-  - **关键实测发现（预取带宽反噬悖论）**：`les_trained_pred_d12`（`window=40, depth=12`）虽然将命中率进一步推高至 `83.3%`、按需读压至 `839 MiB`，但解码速度却回落 24.5% 至 `7.40 t/s`，直接证明尾部低置信度预取会加剧闪存队列竞争并暴露 P99 尾延迟。
-- **两项上游可合入补丁（`patches/0001-*.patch`、`patches/0002-*.patch`）**：
-  1. 修复 `omni-ios.cpp` 与 `token2wav-impl.cpp` 在 `ENABLE_COREML=OFF` 下的编译链接错误；
-  2. 修复 `llama-moe-slot.cpp` 在独占上下文（`reuse_windows`）多轮对话 Prefill→Decode 切换时误清私有解码窗口缓存的回归缺陷、收敛 `ubatch_acc` 跨层行数跟踪边界，并将 `test-moe-slot-window.cpp` 泛化支持含前导 Dense 层（`leading_dense_block_count > 0`）的模型，三组不变量单测全量通过。
+  - **方法学修正（关于早期单次 `t/s` 波动）**：首轮单次运行中 `d=12` 曾录得 `7.40 t/s`；在第二轮 7 臂受控消融中，`d=12` 实测达到 `11.50 t/s`（并发 I/O / NVMe 状态会造成 1.5–1.6× 的墙钟抖动）。因此判定调度优劣**以确定性指标 `total[final] miss / MiB / pfskip / pfread` 为主判据**，端到端 `t/s` 仅在空载多轮中位数下对比。
+- **阶段二：LFU-Decay 替换、热专家防驱逐、自适应预取门控与熵规划（已完成 C++ 落地与 7 臂验证）**：
+  - 导出补丁 `patches/0003-les-add-lfu-decay-eviction-and-adaptive-prefetch-gate.patch`（`6c5423a`），全部新增开关默认关闭（零回归风险），在新策略开启下三组 `test-moe-slot-window` 单元测试 **3/3 全通**；
+  - 7 臂受控消融（`artifacts/ablate_20261227_010657/summary.md`，全部 **100% 逐 token 无损一致**）：
+    - `w=32, d=8`（同 864-slot 预算）：`d8_lru_base` (`12,303 miss / 15,859.3 MiB / pfskip=20`) → `d8_lfu_decay` (`12,174 / 15,693.0 MiB / pfskip=12`) → `d8_lfu_gated` (`12,073 / 15,562.9 MiB / pfread=1502`) → `d8_lfu_layerwin`（`tools/plan_layer_windows.py` 熵规划）**`12,033 miss / 15,511.3 MiB`（-270 miss, -348.0 MiB）、`pfskip=8`（-60%）**；
+    - `w=40, d=12`：`d12_lru_base` (`10,595 miss / 13,657.6 MiB / pfskip=32 / pfread=2077`) → `d12_lfu_gated` **`10,146 miss / 13,078.8 MiB`（-449 miss, -578.8 MiB, -4.24%）、`pfskip=22`（-31.3%）、`pfread=1866`（-10.2%，`adapt_trim=368`）**。
+- **已导出上游补丁清单（`patches/`）**：
+  1. `0001-fix-omni-non-coreml-build-guards.patch`：修复 `omni-ios.cpp` 与 `token2wav-impl.cpp` 在 `ENABLE_COREML=OFF` 下的编译链接错误；
+  2. `0002-les-preserve-exclusive-decode-window-and-fix-slot-test.patch`：修复 `llama-moe-slot.cpp` 在独占上下文（`reuse_windows`）Prefill→Decode 切换时误清私有解码窗口缓存、收敛 `ubatch_acc` 跨层行数跟踪边界，并将 `test-moe-slot-window.cpp` 泛化支持含前导 Dense 层的模型；
+  3. `0003-les-add-lfu-decay-eviction-and-adaptive-prefetch-gate.patch`：实现可开关 `LLAMA_MOE_EVICT_POLICY=lfu-decay`、`LLAMA_MOE_HOT_PIN_MIN`、`LLAMA_MOE_PREFETCH_MAX_READ` 与 `LLAMA_MOE_PREFETCH_ADAPTIVE`。
+
+### 阶段三：第二几何模型 `MiniCPM-V-4.7-35B-A3B` 跨架构验证（已完成空载实测闭环）
+- **模型重打包与逐字节校验（`tasks/pack-model.sh`）**：将 `MiniCPM-V-4_7-35B-A3B-mix_q3gud_im.gguf`（`qwen35moe`，40 MoE 层 × 256 专家 / top-8，`14.44 GiB`）重打包为 4096 字节页对齐 LES 1.0 单文件（`resident_bytes = 1.55 GiB`，`expert_bytes = 12.89 GiB`），`convert_les_gguf.py verify` 通过 **`OK: 653 byte-identical (613 resident tensors + 40 expert regions)`**。
+- **3/3 单元测试全通**：在 35B `qwen35moe` + `lfu-decay + hot_pin_min=3 + pf_adaptive=1` 下 `test-moe-slot-window` 三组不变量全量通过。
+- **7 臂空载对照（`artifacts/ablate35b_20261227_014449/summary.md`）**：
+  - 原始 `mmap_oracle`（全量常驻）在 32GB 统一内存下飙升至 **`26,402 MiB` RSS / `13,452 MiB` Footprint** 并触发 Metal `Compute error`（直接复现端侧内存墙）；
+  - 全部 6 个 LES 臂（Footprint 仅 `0.49–2.58 GiB`）**100% 逐 token 严格一致**；
+  - `w24, d=8`（**同 2.18 GiB 物理内存预算**）：上游 LRU `6.90 t/s` (`10,185 miss / 13,129.1 MiB / pfskip=81 / pfread=2,436`) → `lfu-decay` `8.10 t/s` (`+17.4%`, `10,078 miss / pfskip=51`) → **`lfu-decay + hot_pin=3 + pf_adaptive=1` 达 `9.50 t/s`（`+37.7%` vs 上游 LES 1.0，`2.07×` vs 纯按需 `4.60 t/s`），`total[final] miss` 降至 `9,683`（`-647.1 MiB`, `-4.93%`），`pfskip` 降低 `59.3%`（`81 → 33`），采样 `pfread` 降低 `10.9%`（`2,436 → 2,170`, `adapt_trim=765`）**；
+  - `w32, d=8`：`lfu_gated` 将 `total[final] miss` 从 `9,549` 降至 **`9,106`（`-571.1 MiB`, `-4.64%`）**，`pfskip` 降 **`52.5%`**（`40 → 19`），`pfread` 降 **`14.2%`**（`2,335 → 2,003`）。
+  - 跨层路由 Top-8 召回率达 **`81.63%`**，静态 Top-24 热专家覆盖率 **`73.05%`**；`tools/plan_layer_windows.py` 规划在同 960-slot 预算下再降模拟缺失 **`-2.45%`**。
 
 ### 阶段二：无损调度器核心升级（主攻上游可合入 C++ 补丁）
 1. **频率衰减混合槽位替换（LFU-Decay + Prediction Pinning）**：

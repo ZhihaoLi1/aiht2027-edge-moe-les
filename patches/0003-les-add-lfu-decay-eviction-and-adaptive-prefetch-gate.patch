@@ -1,0 +1,228 @@
+From 6c5423a13d493638f79947161ddbab35376a6ccc Mon Sep 17 00:00:00 2001
+From: Adrian <adrian@ZhihaodeMacBook-Pro.local>
+Date: Sun, 27 Dec 2026 01:06:23 +0800
+Subject: [PATCH] les: add opt-in LFU-decay eviction, hot-expert prefetch pin,
+ and adaptive prefetch gating
+
+---
+ src/llama-moe-slot.cpp | 124 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 122 insertions(+), 2 deletions(-)
+
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 70484af..303b1ca 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -764,6 +764,10 @@ struct llama_moe_slot_runtime::impl {
+         std::vector<int32_t> slot_to_expert;
+         std::vector<int32_t> expert_to_slot;
+         std::vector<uint64_t> slot_age;
++        std::vector<uint16_t> expert_freq;
++        uint64_t freq_steps = 0;
++        int32_t  ema_miss_x100 = 0;
++        uint64_t ema_steps = 0;
+         uint64_t age = 0;
+         std::mutex mutex;
+     };
+@@ -918,6 +922,7 @@ struct llama_moe_slot_runtime::impl {
+             state.slot_to_expert.assign(n_slots, kSlotFree);
+             state.expert_to_slot.assign(n_expert, kSlotFree);
+             state.slot_age.assign(n_slots, 0);
++            state.expert_freq.assign(n_expert, 0);
+             state.promoted.assign(n_slots, 0);
+             // window_start 不在这里算 —— decode_window 要到 resolve_decode_window()
+             // 才确定，此处还是 0。在那边统一赋值，否则所有层会共用窗口起点 [0, W)，
+@@ -966,6 +971,34 @@ struct llama_moe_slot_runtime::impl {
+             }
+         }
+ 
++        {
++            const char * pol = std::getenv("LLAMA_MOE_EVICT_POLICY");
++            evict_lfu_decay = pol && (std::strcmp(pol, "lfu-decay") == 0 || std::strcmp(pol, "lfu_decay") == 0);
++            const char * di = std::getenv("LLAMA_MOE_LFU_DECAY_INTERVAL");
++            if (di && *di) {
++                const int v = std::atoi(di);
++                if (v > 0) {
++                    lfu_decay_interval = (uint64_t) v;
++                }
++            }
++            const char * hp = std::getenv("LLAMA_MOE_HOT_PIN_MIN");
++            if (hp && *hp) {
++                hot_pin_min = std::max(0, std::atoi(hp));
++            }
++            const char * mr = std::getenv("LLAMA_MOE_PREFETCH_MAX_READ");
++            if (mr && *mr) {
++                pf_max_read = std::max(0, std::atoi(mr));
++            }
++            pf_adaptive = moe_env_on("LLAMA_MOE_PREFETCH_ADAPTIVE", false);
++            if (evict_lfu_decay || hot_pin_min > 0 || pf_max_read > 0 || pf_adaptive) {
++                moe_log("policy: evict=%s decay_interval=%llu hot_pin_min=%d pf_max_read=%d pf_adaptive=%s",
++                        evict_lfu_decay ? "lfu-decay" : "lru",
++                        (unsigned long long) lfu_decay_interval,
++                        hot_pin_min,
++                        pf_max_read,
++                        pf_adaptive ? "on" : "off");
++            }
++        }
+         moe_log("init pack=%s pack_layers=%d/%d bank=%d shared=%s experts=%d io_threads=%d stride0=%zu preadv=on park_window=%s",
+             n_pack_ok == n_enabled && n_enabled > 0 ? "on" : (n_pack_ok > 0 ? "partial" : "off"),
+             n_pack_ok, n_enabled, (int) n_slots, shared_bank ? "on" : "off",
+@@ -1227,6 +1260,7 @@ struct llama_moe_slot_runtime::impl {
+         }
+         if (slot < 0) {
+             uint64_t oldest = UINT64_MAX;
++            uint16_t best_freq = UINT16_MAX;
+             for (int32_t cand = from; cand < hi; ++cand) {
+                 const int32_t resident = st.slot_to_expert[(size_t) cand];
+                 if (resident == kSlotPending) {
+@@ -1239,7 +1273,19 @@ struct llama_moe_slot_runtime::impl {
+                 if (is_promoted_slot(st, cand)) {
+                     continue;
+                 }
+-                if (st.slot_age[(size_t) cand] < oldest) {
++                const uint16_t f = (resident >= 0 && (size_t) resident < st.expert_freq.size())
++                    ? st.expert_freq[(size_t) resident] : 0;
++                if (!cache_only && hot_pin_min > 0 && f >= (uint16_t) hot_pin_min) {
++                    n_hot_pin_skipped.fetch_add(1, std::memory_order_relaxed);
++                    continue;
++                }
++                if (evict_lfu_decay) {
++                    if (f < best_freq || (f == best_freq && st.slot_age[(size_t) cand] < oldest)) {
++                        best_freq = f;
++                        oldest = st.slot_age[(size_t) cand];
++                        slot = cand;
++                    }
++                } else if (st.slot_age[(size_t) cand] < oldest) {
+                     oldest = st.slot_age[(size_t) cand];
+                     slot = cand;
+                 }
+@@ -1970,6 +2016,12 @@ struct llama_moe_slot_runtime::impl {
+             }
+             moe_log("prefill bytes/layer (MiB, desc): %s", s.c_str());
+         }
++        if (evict_lfu_decay || hot_pin_min > 0 || pf_max_read > 0 || pf_adaptive) {
++            moe_log("policy-stats: evict=%s hot_pin_skipped=%llu adaptive_trimmed=%llu",
++                    evict_lfu_decay ? "lfu-decay" : "lru",
++                    (unsigned long long) n_hot_pin_skipped.load(std::memory_order_relaxed),
++                    (unsigned long long) n_adaptive_trimmed.load(std::memory_order_relaxed));
++        }
+         lookahead.stop();
+         log_io("final");
+         report_merge();
+@@ -2476,9 +2528,13 @@ struct llama_moe_slot_runtime::impl {
+         // 先过滤就只把「真需要读的」交给 worker，批次更小、完成更快、丢得更少。
+         std::vector<int32_t> need_read;
+         need_read.reserve(pred.size());
++        int32_t tgt_ema_miss_x100 = 0;
++        uint64_t tgt_ema_steps = 0;
+         {
+             auto & tgt = layers[(size_t) target];
+             std::lock_guard<std::mutex> lk(tgt.mutex);
++            tgt_ema_miss_x100 = tgt.ema_miss_x100;
++            tgt_ema_steps = tgt.ema_steps;
+             for (int32_t e : pred) {
+                 if (e >= 0 && e < n_expert && tgt.expert_to_slot[(size_t) e] < 0) {
+                     need_read.push_back(e);
+@@ -2486,6 +2542,27 @@ struct llama_moe_slot_runtime::impl {
+             }
+         }
+         lookahead.n_pred_cached.fetch_add(pred.size() - need_read.size(), std::memory_order_relaxed);
++        int32_t allow_reads = (int32_t) need_read.size();
++        if (pf_max_read > 0 && allow_reads > pf_max_read) {
++            allow_reads = pf_max_read;
++        }
++        if (pf_adaptive && tgt_ema_steps >= 4) {
++            // Throttle tail speculative reads on low-miss layers to protect SSD queue latency.
++            int32_t layer_cap = 2;
++            if (tgt_ema_miss_x100 > 450) {
++                layer_cap = allow_reads;
++            } else if (tgt_ema_miss_x100 > 250) {
++                layer_cap = std::min(allow_reads, 6);
++            } else if (tgt_ema_miss_x100 > 150) {
++                layer_cap = std::min(allow_reads, 4);
++            }
++            allow_reads = std::min(allow_reads, layer_cap);
++        }
++        if (allow_reads < (int32_t) need_read.size()) {
++            n_adaptive_trimmed.fetch_add((uint64_t) (need_read.size() - (size_t) allow_reads),
++                                         std::memory_order_relaxed);
++            need_read.resize((size_t) allow_reads);
++        }
+         if (!need_read.empty()) {
+             // Cached predictions need no read, but still need eviction protection.
+             lookahead.arm(target, need_read, pred);
+@@ -3100,6 +3177,14 @@ struct llama_moe_slot_runtime::impl {
+     ggml_tensor *           pred_state = nullptr;
+     uint64_t                pred_step  = 0;
+ 
++    bool     evict_lfu_decay    = false;
++    uint64_t lfu_decay_interval = 32;
++    int32_t  hot_pin_min        = 0;
++    int32_t  pf_max_read        = 0;
++    bool     pf_adaptive        = false;
++    std::atomic<uint64_t> n_hot_pin_skipped{0};
++    std::atomic<uint64_t> n_adaptive_trimmed{0};
++
+     std::atomic<bool> parked{false};
+     std::mutex park_mutex;
+ 
+@@ -3949,6 +4034,7 @@ void llama_moe_slot_runtime::process(
+             // 第二轮才放宽。这样预测会用的条目能多留一步 —— 零 I/O 成本的收益。
+             for (int pass = 0; pass < 2 && slot < 0; ++pass) {
+                 uint64_t oldest = UINT64_MAX;
++                uint16_t best_freq = UINT16_MAX;
+                 for (int32_t candidate = alloc_lo; candidate < alloc_hi; ++candidate) {
+                     const int32_t resident = state.slot_to_expert[candidate];
+                     if (resident == kSlotPending) {
+@@ -3957,7 +4043,18 @@ void llama_moe_slot_runtime::process(
+                     if (pass == 0 && !keep.empty() && keep[(size_t) resident]) {
+                         continue;   // 预测下一步要用，先不动它
+                     }
+-                    if (request_index[resident] < 0 && state.slot_age[candidate] < oldest) {
++                    if (request_index[resident] >= 0) {
++                        continue;
++                    }
++                    if (pimpl->evict_lfu_decay) {
++                        const uint16_t f = (resident >= 0 && (size_t) resident < state.expert_freq.size())
++                            ? state.expert_freq[(size_t) resident] : 0;
++                        if (f < best_freq || (f == best_freq && state.slot_age[candidate] < oldest)) {
++                            best_freq = f;
++                            oldest = state.slot_age[candidate];
++                            slot = candidate;
++                        }
++                    } else if (state.slot_age[candidate] < oldest) {
+                         oldest = state.slot_age[candidate];
+                         slot = candidate;
+                     }
+@@ -4111,6 +4208,29 @@ void llama_moe_slot_runtime::process(
+     if (window_mode && n_tokens <= 1 && layer < (int) pimpl->miss_per_layer.size()) {
+         pimpl->miss_per_layer[(size_t) layer] += (uint64_t) n_miss;
+     }
++    if (window_mode && n_tokens <= 1) {
++        // Update per-layer decayed access frequencies and miss EMA under state.mutex.
++        if (state.expert_freq.size() == (size_t) pimpl->n_expert) {
++            state.freq_steps++;
++            if (pimpl->lfu_decay_interval > 0 && (state.freq_steps % pimpl->lfu_decay_interval) == 0) {
++                for (auto & f : state.expert_freq) {
++                    f >>= 1;
++                }
++            }
++            for (int32_t e = 0; e < pimpl->n_expert; ++e) {
++                if (request_index[(size_t) e] >= 0 && state.expert_freq[(size_t) e] < 255) {
++                    state.expert_freq[(size_t) e]++;
++                }
++            }
++        }
++        const int32_t cur_x100 = n_miss * 100;
++        if (state.ema_steps == 0) {
++            state.ema_miss_x100 = cur_x100;
++        } else {
++            state.ema_miss_x100 = (state.ema_miss_x100 * 3 + cur_x100) / 4;
++        }
++        state.ema_steps++;
++    }
+ 
+     const uint64_t ubatch_idx = n_tokens <= 1 ? pimpl->n_decode_step : pimpl->n_prefill_ubatch;
+     const bool sample_layer = (layer == 0 || layer == 1 ||
+-- 
+2.50.1 (Apple Git-155)
+
