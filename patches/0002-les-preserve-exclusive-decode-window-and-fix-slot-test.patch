@@ -1,0 +1,248 @@
+From 973c103d68b977c28109c2ec7da665fbbd512edd Mon Sep 17 00:00:00 2001
+From: Adrian <adrian@ZhihaodeMacBook-Pro.local>
+Date: Sat, 26 Dec 2026 23:33:11 +0800
+Subject: [PATCH] les: preserve exclusive decode windows across prefill, bound
+ ubatch phase tracking, and generalize test-moe-slot-window
+
+---
+ src/llama-moe-slot.cpp         | 32 +++++++++++---------
+ tests/test-moe-slot-window.cpp | 53 ++++++++++++++++++++--------------
+ 2 files changed, 50 insertions(+), 35 deletions(-)
+
+diff --git a/src/llama-moe-slot.cpp b/src/llama-moe-slot.cpp
+index 43ea2a3..70484af 100644
+--- a/src/llama-moe-slot.cpp
++++ b/src/llama-moe-slot.cpp
+@@ -804,6 +804,7 @@ struct llama_moe_slot_runtime::impl {
+         int n_tokens = 0;
+         int n_used = 0;
+         int n_layers = 0;
++        int last_layer = -1;
+         int unique_sum = 0;
+         int miss_sum = 0;
+         int win_sum = 0;   // experts copied from decode window this ubatch
+@@ -3645,7 +3646,11 @@ void llama_moe_slot_runtime::process(
+     // 用 n_rows 就会把 prefill 的最后一层误判成 decode：窗口路径被打开、
+     // 触发中途的阶段切换清缓存，最后层按窗口张量算 —— prefill 结果随之改变。
+     // `cur.n_tokens` 在本次 ubatch 的第一个 MoE 层写入，对后续各层都成立。
+-    const int32_t n_tokens_ub = pimpl->cur.n_layers > 0 ? pimpl->cur.n_tokens : n_rows;
++    const bool same_ubatch = pimpl->cur.n_layers > 0 &&
++                             layer > pimpl->cur.last_layer &&
++                             (n_rows == pimpl->cur.n_tokens ||
++                              (layer == pimpl->last_moe_layer && n_rows <= pimpl->cur.n_tokens));
++    const int32_t n_tokens_ub = same_ubatch ? pimpl->cur.n_tokens : n_rows;
+ 
+     const bool decode = n_tokens_ub == 1;
+     // 窗口也覆盖投机验证这类**小批次**（批宽 = n_max+1）：它们与单 token decode 走
+@@ -3722,10 +3727,11 @@ void llama_moe_slot_runtime::process(
+             const char * e = std::getenv("LLAMA_MOE_KEEP_DECODE");
+             return e && e[0] == '1' && e[1] == '\0';
+         }();
+-        if (keep_decode) {
++        if (reuse_windows || keep_decode) {
+             static bool logged = false;
+             if (!logged) {
+-                moe_log("decode-cache: keeping window mapping across prefill (LLAMA_MOE_KEEP_DECODE=1)");
++                moe_log("decode-cache: keeping private window mapping across prefill (exclusive=%d)",
++                        reuse_windows ? 1 : 0);
+                 logged = true;
+             }
+         } else {
+@@ -3744,16 +3750,13 @@ void llama_moe_slot_runtime::process(
+             pimpl->pf_state[i].store(0, std::memory_order_release);
+         }
+ 
+-        if (!keep_decode) {
+-            //
+-            if (pimpl->prewarm_ready) {
+-                const size_t n_before = pimpl->prewarm_placed.size();
+-                pimpl->publish_prewarm_placed(layer);
+-                pimpl->prewarm_ready = false;   // one-shot per turn
+-                moe_log("prewarm: reattached %zu prewarmed experts (no I/O, survived prefill)", n_before);
+-            } else {
+-                pimpl->prewarm_windows(layer);
+-            }
++        if (pimpl->prewarm_ready) {
++            const size_t n_before = pimpl->prewarm_placed.size();
++            pimpl->publish_prewarm_placed(layer);
++            pimpl->prewarm_ready = false;   // one-shot per turn
++            moe_log("prewarm: reattached %zu prewarmed experts (no I/O, survived prefill)", n_before);
++        } else if (!(reuse_windows || keep_decode)) {
++            pimpl->prewarm_windows(layer);
+         }
+     }
+     // 阶段判据必须是 `window_mode` 而不是 `decode`：投机验证（批宽 = n_max+1）与
+@@ -4072,7 +4075,7 @@ void llama_moe_slot_runtime::process(
+     // ubatch 级的记账与阶段判定都以**第一个 MoE 层**为起点，不是 layer 0：
+     // 有些架构（如 minicpm5_moe）前面的层是 dense FFN，process() 根本不会被调到，
+     // 用 layer 0 判会让累加器永远不重置，读到上一个 ubatch 的陈旧 token 数。
+-    if (layer == pimpl->first_moe_layer) {
++    if (layer == pimpl->first_moe_layer || !same_ubatch) {
+         if (pimpl->cur.n_layers > 0) {
+             pimpl->flush_ubatch(pimpl->cur.n_tokens <= 1 ? "decode" : "prefill",
+                 pimpl->cur.n_tokens <= 1 ? pimpl->n_decode_step : pimpl->n_prefill_ubatch);
+@@ -4087,6 +4090,7 @@ void llama_moe_slot_runtime::process(
+         pimpl->cur.n_used = n_used;
+     }
+ 
++    pimpl->cur.last_layer = layer;
+     pimpl->cur.n_layers++;
+     pimpl->cur.unique_sum += n_unique;
+     pimpl->cur.miss_sum += n_miss;
+diff --git a/tests/test-moe-slot-window.cpp b/tests/test-moe-slot-window.cpp
+index de9714a..c8bc665 100644
+--- a/tests/test-moe-slot-window.cpp
++++ b/tests/test-moe-slot-window.cpp
+@@ -26,6 +26,13 @@ static void check_window(const char * path) {
+     if (!model) { throw std::runtime_error("Could not load the expert-stripped model"); }
+     llama_moe_slot_runtime runtime(*model);
+     if (runtime.decode_window() < 8) { throw std::runtime_error("Test requires a private decode window"); }
++    int l0 = 0;
++    while (l0 < llama_model_n_layer(model.get()) && !runtime.uses_layer(l0)) {
++        ++l0;
++    }
++    if (l0 + 3 >= llama_model_n_layer(model.get())) {
++        throw std::runtime_error("Test requires at least four routed MoE layers");
++    }
+     runtime.prewarm_experts();
+ 
+     ggml_context_ptr ctx(ggml_init({1024 * 1024, nullptr, false}));
+@@ -34,8 +41,11 @@ static void check_window(const char * path) {
+         std::memcpy(input->data, ids.data(), ids.size() * sizeof(ids[0]));
+         return input;
+     };
+-    auto run = [&](llama_moe_slot_runtime & owner, const std::vector<int32_t> & ids, int layer = 0,
++    auto run = [&](llama_moe_slot_runtime & owner, const std::vector<int32_t> & ids, int layer = -1,
+                    const ggml_tensor * prediction = nullptr) {
++        if (layer < 0) {
++            layer = l0;
++        }
+         auto * input = tensor_ids(ids);
+         auto * out = ggml_dup_tensor(ctx.get(), input);
+         owner.process(layer, input, out, prediction);
+@@ -58,7 +68,7 @@ static void check_window(const char * path) {
+     for (size_t i = 0; i < shared.size(); ++i) {
+         if (shared[i] != int32_t(i % 8)) { throw std::runtime_error("Invalid prefill slot mapping"); }
+     }
+-    const auto & layer = model->layers[0];
++    const auto & layer = model->layers[l0];
+     using pair = std::pair<const ggml_tensor *, const ggml_tensor *>;
+     for (auto tensors : {pair{layer.ffn_gate_exps, layer.ffn_gate_exps_dec},
+                          pair{layer.ffn_up_exps, layer.ffn_up_exps_dec},
+@@ -110,7 +120,8 @@ static void check_window(const char * path) {
+     const char * reads = std::getenv("LLAMA_MOE_PREFETCH_READ");
+     const bool prefetch_enabled = lookahead && std::atoi(lookahead) && (!reads || std::atoi(reads));
+     if (runtime.routing_prediction_width(1) != runtime.lookahead_prefetch_depth() ||
+-        runtime.routing_prediction_width(runtime.window_max_rows()+1) != (prefetch_enabled ? 8 : 0)) {
++        runtime.routing_prediction_width(runtime.window_max_rows()+1) !=
++            (prefetch_enabled ? int(model->hparams.n_expert_used) : 0)) {
+         throw std::runtime_error("Incorrect routing prediction width");
+     }
+     if (prefetch_enabled) {
+@@ -118,9 +129,9 @@ static void check_window(const char * path) {
+         // File offsets provide an independent oracle for the returned slots.
+         auto next = prefill;
+         for (auto & expert : next) { expert += 32; }
+-        run(runtime, next, 1);
++        run(runtime, next, l0 + 1);
+         auto check_layer_one = [&](const std::vector<int32_t> & experts, const std::vector<int32_t> & mapped) {
+-            const auto & weights = model->layers[1];
++            const auto & weights = model->layers[l0 + 1];
+             for (auto * tensor : {weights.ffn_gate_exps, weights.ffn_up_exps,
+                                   weights.ffn_down_exps, weights.ffn_gate_up_exps}) {
+                 if (!tensor) { continue; }
+@@ -151,22 +162,22 @@ static void check_window(const char * path) {
+         if (!unified || std::atoi(unified)) {
+             // Make the next layer's oldest experts part of the prediction, along
+             // with one missing expert. Its speculative read must keep the hits.
+-            const int width = int(model->layers[3].ffn_down_exps_dec->ne[2]);
++            const int width = int(model->layers[l0 + 3].ffn_down_exps_dec->ne[2]);
+             for (int start = 0; start < width; start += 8) {
+                 auto group = decode;
+                 for (auto & e : group) { e = std::min(start + e, width - 1); }
+-                run(runtime, group, 3);
++                run(runtime, group, l0 + 3);
+             }
+-            run(runtime, decode, 2);
++            run(runtime, decode, l0 + 2);
+             auto mixed = decode;
+             mixed.back() = width;
+             const auto before = runtime.counters_snapshot().miss;
+-            run(runtime, decode, 2, tensor_ids(mixed));
++            run(runtime, decode, l0 + 2, tensor_ids(mixed));
+             wait_reads(before + 1);
+             // Inspect only the resident predictions, independent of when the
+             // worker publishes its newly read slot.
+             mixed.back() = mixed.front();
+-            run(runtime, mixed, 3);
++            run(runtime, mixed, l0 + 3);
+             if (runtime.counters_snapshot().miss != before + 1) {
+                 throw std::runtime_error("Speculative reads evicted a predicted resident expert");
+             }
+@@ -178,12 +189,12 @@ static void check_window(const char * path) {
+         auto changed = next;
+         std::reverse(changed.begin(), changed.end());
+         std::replace(changed.begin(), changed.end(), next[7], 99);
+-        const auto mapped = run(runtime, changed, 1);
++        const auto mapped = run(runtime, changed, l0 + 1);
+         check_layer_one(changed, mapped);
+         if (*std::max_element(mapped.begin(), mapped.end()) < 8) {
+             throw std::runtime_error("No expert used a free slot from the preceding layer");
+         }
+-        run(runtime, next, 1);
++        run(runtime, next, l0 + 1);
+         // On a changed batch width there is no matching routing history.
+         // The graph predicts seven hits and one wrong expert for the next layer.
+         auto wider = resident_prefill;
+@@ -191,19 +202,19 @@ static void check_window(const char * path) {
+         auto predicted = wider;
+         for (auto & e : predicted) { e += 64; }
+         const auto before_prediction = runtime.counters_snapshot().miss;
+-        run(runtime, wider, 0, tensor_ids(predicted));
++        run(runtime, wider, l0, tensor_ids(predicted));
+         wait_reads(before_prediction + 8);
+         std::replace(predicted.begin(), predicted.end(), 71, 99);
+-        check_layer_one(predicted, run(runtime, predicted, 1));
++        check_layer_one(predicted, run(runtime, predicted, l0 + 1));
+         if (runtime.counters_snapshot().miss != before_prediction + 9) {
+             throw std::runtime_error("Expected one demand read after a changed-width prediction");
+         }
+-        run(runtime, next, 1);
++        run(runtime, next, l0 + 1);
+         // Use the entire bank, including slots occupied by unsuccessful predictions.
+         std::vector<int32_t> full(32);
+         std::iota(full.begin(), full.end(), 24);
+         route(prefill);
+-        auto full_slots = run(runtime, full, 1);
++        auto full_slots = run(runtime, full, l0 + 1);
+         std::sort(full_slots.begin(), full_slots.end());
+         for (size_t i = 0; i < full_slots.size(); ++i) {
+             if (full_slots[i] != int(i)) { throw std::runtime_error("Predictions reduced the usable bank"); }
+@@ -218,19 +229,19 @@ static void check_window(const char * path) {
+             }
+             const auto before = runtime.counters_snapshot().miss;
+             route(repeated);
+-            const auto ids = run(runtime, unexpected, 1);
++            const auto ids = run(runtime, unexpected, l0 + 1);
+             const auto reads = runtime.counters_snapshot().miss - before;
+             if (reads >= 24 + 8) { throw std::runtime_error("Demand waited for every unused prediction"); }
+             check_layer_one(unexpected, ids);
+-            run(runtime, full, 1);
++            run(runtime, full, l0 + 1);
+             route(repeated);
+-            check_layer_one(full, run(runtime, full, 1));
++            check_layer_one(full, run(runtime, full, l0 + 1));
+         }
+-        run(runtime, next, 1);
++        run(runtime, next, l0 + 1);
+         route(prefill);
+         runtime.park_expert_memory();
+         runtime.ensure_unparked();
+-        run(runtime, next, 1);
++        run(runtime, next, l0 + 1);
+     }
+     route(prefill);
+     {
+-- 
+2.50.1 (Apple Git-155)
+

@@ -1,0 +1,72 @@
+project: aiht2027-topic-7.3-edge-moe-les
+upstream_repo: https://github.com/tc-mb/llama.cpp-omni
+upstream_base_commit: 5b7bb3b3e4aa31db0174226eaf454cf6b323dd68
+
+models:
+  minicpm5_15b_a2_5b:
+    modelscope_id: OpenBMB/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF
+    arch: minicpm5_moe
+    gguf_file: models/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF/MiniCPM5-15B-A2_5B-Q3_gud-LCO.gguf
+    predictor_safetensors: models/MiniCPM5-15B-A2.5B-Q3_gud-LCO-GGUF/MiniCPM5-15B-A2_5B-expert_prefetch_predictor.safetensors
+    n_dense_layers: 1
+    n_moe_layers: 27
+    n_experts: 160
+    top_k: 16
+    n_shared_experts: 1
+  minicpm_v_4_7_35b_a3b:
+    modelscope_id: OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf
+    arch: qwen35moe
+    n_moe_layers: 40
+    n_experts: 256
+    top_k: 8
+
+memory_tiers:
+  tier_4gb_phone:
+    moe_slot_bank: 64
+    moe_decode_window: 24
+    f_nocache: 1
+  tier_8gb_phone:
+    moe_slot_bank: 160
+    moe_decode_window: 32
+    f_nocache: 1
+  tier_12gb_flagship:
+    moe_slot_bank: 160
+    moe_decode_window: 48
+    f_nocache: 1
+
+arms:
+  - id: mmap_oracle
+    f_nocache: 0
+    lossless_oracle: true
+  - id: cold_demand_only
+    f_nocache: 1
+    moe_slot_bank: 160
+    moe_decode_window: 0
+    lookahead_prefetch: 0
+  - id: les_window32_nopf
+    f_nocache: 1
+    moe_slot_bank: 160
+    moe_decode_window: 32
+    lookahead_prefetch: 0
+  - id: les_self_router_d8
+    f_nocache: 1
+    moe_slot_bank: 160
+    moe_decode_window: 32
+    lookahead_prefetch: 1
+    lookahead_depth: 8
+  - id: les_trained_pred_d8
+    f_nocache: 1
+    moe_slot_bank: 160
+    moe_decode_window: 32
+    moe_prefill_resident: 16
+    moe_predictor: true
+    lookahead_prefetch: 1
+    lookahead_depth: 8
+  - id: les_trained_pred_d12
+    f_nocache: 1
+    moe_slot_bank: 160
+    moe_decode_window: 40
+    moe_prefill_resident: 16
+    moe_predictor: true
+    lookahead_prefetch: 1
+    lookahead_depth: 12
