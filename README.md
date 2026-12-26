@@ -1,8 +1,11 @@
 # AIHT2027 Topic 7.3 — Edge MoE Expert Streaming Co-Optimization (LES)
 
+> [![Open in ModelScope](https://img.shields.io/badge/ModelScope-Studio%20%26%20Demo-624aff)](https://modelscope.cn/studios/adrian8888/aiht2027-edge-moe-les)
+> [![Profile](https://img.shields.io/badge/ModelScope-adrian8888-blue)](https://modelscope.cn/profile/adrian8888)
+>
 > 魔搭 AI 公开赛 2027（AI Hackathon Tour 2027）方向七 · 课题 7.3：**端侧 MoE 专家流式推理的软硬协同优化**
 >
-> 双端同步开源规划：GitHub 仓库 × 魔搭社区（ModelScope）仓库 / 创空间（Studio）
+> 双端同步开源：GitHub (`https://github.com/ZhihaoLi1/aiht2027-edge-moe-les`) × 魔搭创空间 (`https://modelscope.cn/studios/adrian8888/aiht2027-edge-moe-les`)
 
 ## 项目定位
 

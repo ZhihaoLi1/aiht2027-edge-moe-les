@@ -54,6 +54,12 @@
   - `w24, d=8`（**同 2.18 GiB 物理内存预算**）：上游 LRU `6.90 t/s` (`10,185 miss / 13,129.1 MiB / pfskip=81 / pfread=2,436`) → `lfu-decay` `8.10 t/s` (`+17.4%`, `10,078 miss / pfskip=51`) → **`lfu-decay + hot_pin=3 + pf_adaptive=1` 达 `9.50 t/s`（`+37.7%` vs 上游 LES 1.0，`2.07×` vs 纯按需 `4.60 t/s`），`total[final] miss` 降至 `9,683`（`-647.1 MiB`, `-4.93%`），`pfskip` 降低 `59.3%`（`81 → 33`），采样 `pfread` 降低 `10.9%`（`2,436 → 2,170`, `adapt_trim=765`）**；
   - `w32, d=8`：`lfu_gated` 将 `total[final] miss` 从 `9,549` 降至 **`9,106`（`-571.1 MiB`, `-4.64%`）**，`pfskip` 降 **`52.5%`**（`40 → 19`），`pfread` 降 **`14.2%`**（`2,335 → 2,003`）。
   - 跨层路由 Top-8 召回率达 **`81.63%`**，静态 Top-24 热专家覆盖率 **`73.05%`**；`tools/plan_layer_windows.py` 规划在同 960-slot 预算下再降模拟缺失 **`-2.45%`**。
+- **35B 进阶消融：`LLAMA_MOE_LAYER_WINDOWS` + `LLAMA_MOE_MATMUL_SPLIT`（`artifacts/ablate35b_adv_20261227_020510/summary.md`，全部 6 臂 100% 逐 token 一致）**：
+  - `w24_lru_base` (`15.60 t/s` / `10,185 miss` / `pfskip=128`) → `w24_lfu_gated` (`15.50 t/s` / **`9,717 miss` (-603.3 MiB)** / `pfskip=64`, -50%)；
+  - `w24_lfu_ms2` / `ms3` / `lw_ms2` 将 `total[final] miss` 进一步压至 **`9,474` / `9,457` / `9,455`（-941.0 MiB，-7.17%）**，`pfskip` 从 `128` 骤降至 **`11` / `6` / `2`（-98.4%）**，但解码吞吐在 Apple M5 上反而降至 `12.70 / 10.90 / 8.70 t/s`——证明在高速 NVMe + 统一内存上，每层额外插入 `build_deferred_trigger` CPU/GPU 同步屏障（40 次/token）的开销大于尾部重叠收益；`MATMUL_SPLIT` 应按存储延迟分级开启（高速 NVMe 关闭，慢速手机 UFS/闪存开启）。
+- **分组混合精度理论与 I/O 权衡测算（`tools/analyze_mixed_prec_les.py`）**：
+  - `MiniCPM-V-4.7-35B-A3B`（256E/layer）：仅 **Hot-32 专家（12.5%）即承接 `80.96%` 的路由激活**；朴素 `32 Q4_K / 224 Q2_K` 虽省闪存空间 `18.41%`（`12.89 → 10.52 GiB`），但未常驻时**激活加权 I/O 反增 `+20.18%`**；推荐 **`32 Q3_K / 224 Q2_K`**（闪存空间 **`-22.27%`** 至 `10.02 GiB`，激活加权 I/O **`-4.85%`**）。
+  - `MiniCPM5-15B-A2.5B`（160E/layer）：Hot-32 专家（20%）承接 **`64.32%`** 路由激活。
 
 ### 阶段二：无损调度器核心升级（主攻上游可合入 C++ 补丁）
 1. **频率衰减混合槽位替换（LFU-Decay + Prediction Pinning）**：
